@@ -1,6 +1,6 @@
-# Single-stage build using devel image — ensures flash-attn compiles
-# against the same PyTorch it runs with (no ABI mismatch).
-FROM pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel
+# Single-stage build using official PyTorch 2.16 runtime (CUDA 13.4) matching
+# kbn-004 driver 615.71.09 / CUDA 13.4 (~3.5 GB compressed vs ~14 GB devel).
+FROM docker.io/pytorch/pytorch:2.16.0-cuda13.4-cudnn9-runtime@sha256:9a588af2f78f39f850f6e693a3740284405e287a3dd1d68e5bc7f72b2cd0f297
 
 WORKDIR /app
 
@@ -20,39 +20,37 @@ ENV MKL_NUM_THREADS=2
 ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
 ENV MALLOC_CONF=background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0
 
-# Install system dependencies
+# Install system dependencies (g++ required by TorchInductor C++ codegen)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    git libsndfile1 ffmpeg sox rubberband-cli libjemalloc2 libopus-dev \
+    git g++ libsndfile1 ffmpeg sox rubberband-cli libjemalloc2 libopus-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies
+# Install Python dependencies (Ubuntu 24.04 system Python 3.12 requires PEP 668 override)
+ENV PIP_BREAK_SYSTEM_PACKAGES=1
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
 
-# FlashAttention 2 is an optional optimization. The runtime automatically falls
-# back to PyTorch SDPA when it is absent. Default to the official prebuilt
-# v2.7.4.post1 wheel matching pytorch:2.6.0-cuda12.4 (cp311, cxx11abiFALSE) so
-# sm_86/sm_89 GPUs get FlashAttention 2 without a long CPU compile.
-# (v2.8.3* cu12torch2.6cxx11abiFALSE wheels are misbuilt with cxx11abi=TRUE;
-#  see Dao-AILab/flash-attention#3355.)
-ARG INSTALL_FLASH_ATTN=true
-ARG FLASH_ATTN_WHEEL_URL="https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/flash_attn-2.7.4.post1%2Bcu12torch2.6cxx11abiFALSE-cp311-cp311-linux_x86_64.whl"
-ARG TORCH_CUDA_ARCH_LIST="8.6;8.9"
-RUN if [ "$INSTALL_FLASH_ATTN" = "true" ]; then \
+# PyTorch 2.16 bundles native FlashAttention-2 SDPA kernels, so external
+# flash-attn wheels are disabled by default (avoids ABI/CUDA mismatches).
+ARG INSTALL_FLASH_ATTN=false
+ARG FLASH_ATTN_WHEEL_URL=""
+RUN if [ "$INSTALL_FLASH_ATTN" = "true" ] && [ -n "$FLASH_ATTN_WHEEL_URL" ]; then \
       pip install --no-cache-dir "$FLASH_ATTN_WHEEL_URL"; \
     else \
-      echo "Building without FlashAttention; runtime will use SDPA"; \
+      echo "Building without external flash-attn; runtime will use PyTorch 2.16 native SDPA"; \
     fi
 
-# Optional quantization (bitsandbytes for int8 only; torchao==0.16.0 removed
-# because it is incompatible with torch==2.6.0+cu124 and logs startup errors).
-RUN pip install --no-cache-dir "bitsandbytes==0.49.2" || true
+# Quantization support: torchao 0.18.0 for INT8/FP8 weight-only quantization
+# on PyTorch 2.16; bitsandbytes kept optional for legacy QUANTIZE=int8.
+RUN pip install --no-cache-dir "torchao==0.18.0" \
+    && (pip install --no-cache-dir "bitsandbytes==0.49.2" || true)
 
-# Streaming TTS fork — MUST be last pip install to override qwen-tts==0.1.1
-# from requirements.txt. Adds stream_generate_voice_clone() method.
-# No || true — this is required, fail the build if it doesn't install.
+# Streaming TTS fork (wip/experimental) — MUST be last pip install to override
+# qwen-tts==0.1.1 from requirements.txt. Adds stream_generate_voice_clone(),
+# fast codebook predictor, manual codebook CUDA graph capture, and GPU-resident
+# repetition penalty.
 RUN pip install --no-cache-dir --no-deps --force-reinstall \
-    "qwen-tts @ git+https://github.com/rekuenkdr/Qwen3-TTS-streaming.git@b8db6ff1cebc0d6554cf0977045850bcc796b383"
+    "qwen-tts @ git+https://github.com/rekuenkdr/Qwen3-TTS-streaming.git@65a29b4486845b4685cdebae3e83eb9482c3eafe"
 
 # Copy application
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh

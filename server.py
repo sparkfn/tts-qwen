@@ -17,12 +17,15 @@ import re
 import uuid
 import numpy as np
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+import threading
 import scipy.signal as scipy_signal
 import logging
 import sys
 import base64
 import heapq
+import inspect
+import subprocess
 from dataclasses import dataclass, field
 
 from loguru import logger
@@ -127,8 +130,8 @@ def _validate_env():
     errors = []
 
     quantize = os.getenv("QUANTIZE", "").lower()
-    if quantize not in ("", "fp8", "int8"):
-        errors.append("QUANTIZE=%r. Valid: '', 'fp8', 'int8'" % quantize)
+    if quantize not in ("", "fp8", "int8", "int8_wo"):
+        errors.append("QUANTIZE=%r. Valid: '', 'fp8', 'int8', 'int8_wo'" % quantize)
 
     log_fmt = os.getenv("LOG_FORMAT", "json")
     if log_fmt not in ("json", "text"):
@@ -482,6 +485,35 @@ class _QueueDepthTracker:
         async with self._lock:
             self._depth = max(0, self._depth - 1)
 
+    def make_releaser(self):
+        released = False
+
+        async def _release_once() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                await self.release()
+
+        return _release_once
+
+
+class _TrackedStreamingResponse(StreamingResponse):
+    """StreamingResponse guaranteed to invoke on_complete even if disconnected
+    before the body generator starts iterating."""
+
+    def __init__(self, *args, on_complete=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._on_complete = on_complete
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self._on_complete is not None:
+                cb = self._on_complete
+                self._on_complete = None
+                await cb()
+
 
 _queue_tracker = _QueueDepthTracker()
 
@@ -501,6 +533,10 @@ STREAM_TYPE = os.getenv("STREAM_TYPE", "token").lower()
 # Token-mode tuning: frames between emissions, first-chunk emit interval
 STREAM_EMIT_FRAMES = int(os.getenv("STREAM_EMIT_FRAMES", "4"))
 STREAM_FIRST_EMIT = int(os.getenv("STREAM_FIRST_EMIT", "3"))
+
+# wip/experimental streaming fork toggles (default false for A/B gating)
+USE_FAST_CODEBOOK = os.getenv("USE_FAST_CODEBOOK", "false").lower() in ("true", "1")
+USE_CODEBOOK_CUDA_GRAPH = os.getenv("USE_CODEBOOK_CUDA_GRAPH", "false").lower() in ("true", "1")
 
 # Whether the qwen-tts fork with stream_generate_voice_clone() is available.
 # Set during model load after probing the model instance.
@@ -692,35 +728,44 @@ def _resolve_quant_kwargs() -> tuple[torch.dtype, dict]:
             )
         return torch.float16, {"load_in_8bit": True}
 
-    if QUANTIZE == "fp8":
-        # FP8 is applied post-load via torchao — just validate the import here
+    if QUANTIZE in ("fp8", "int8_wo"):
+        # FP8 / INT8 weight-only quantization is applied post-load via torchao
         try:
             import torchao  # noqa: F401
         except ImportError:
             raise ImportError(
-                "torchao is required for QUANTIZE=fp8. "
+                f"torchao is required for QUANTIZE={QUANTIZE}. "
                 "Install it: pip install torchao>=0.5.0"
             )
         return torch.bfloat16, {}
 
     raise ValueError(
-        f"Unknown QUANTIZE value: {QUANTIZE!r}. Must be 'int8', 'fp8', or unset."
+        f"Unknown QUANTIZE value: {QUANTIZE!r}. Must be 'int8', 'int8_wo', 'fp8', or unset."
     )
 
 
-def _apply_fp8_quantization() -> None:
-    """Apply post-load FP8 weight quantization via torchao."""
+def _apply_quantization() -> None:
+    """Apply post-load weight-only quantization via torchao."""
     try:
-        from torchao.quantization import quantize_, Float8WeightOnlyConfig
-        quantize_(model.model, Float8WeightOnlyConfig())
+        if QUANTIZE == "fp8":
+            from torchao.quantization import quantize_, Float8WeightOnlyConfig
+            cfg = Float8WeightOnlyConfig()
+            label = "FP8"
+        elif QUANTIZE == "int8_wo":
+            from torchao.quantization import quantize_, Int8WeightOnlyConfig
+            cfg = Int8WeightOnlyConfig()
+            label = "INT8 weight-only"
+        else:
+            return
+        quantize_(model.model, cfg)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         alloc_mb = torch.cuda.memory_allocated() / 1024 / 1024 if torch.cuda.is_available() else 0
-        logger.bind(gpu_allocated_mb=round(alloc_mb)).success(
-            "FP8 weight quantization applied via torchao"
+        logger.bind(quantize=QUANTIZE, gpu_allocated_mb=round(alloc_mb)).success(
+            f"{label} weight quantization applied via torchao"
         )
     except Exception as e:
-        logger.warning("FP8 quantization failed, continuing without: {}", e)
+        logger.warning("{} quantization failed, continuing without: {}", QUANTIZE, e)
 
 
 def _apply_torch_compile() -> None:
@@ -837,8 +882,8 @@ def _load_model_sync() -> None:
         **quant_kwargs,
     )
 
-    if QUANTIZE == "fp8":
-        _apply_fp8_quantization()
+    if QUANTIZE in ("fp8", "int8_wo"):
+        _apply_quantization()
 
     # Create dedicated CUDA streams for overlapping compute + transfer
     global _inference_stream, _transfer_stream
@@ -870,13 +915,19 @@ def _load_model_sync() -> None:
     # Enable per-token streaming optimizations if fork is installed
     if STREAM_TYPE == "token" and hasattr(model, "enable_streaming_optimizations"):
         try:
-            model.enable_streaming_optimizations(
-                decode_window_frames=80,
-                use_compile=(os.getenv("TORCH_COMPILE", "true").lower() == "true"),
-                compile_mode=TORCH_COMPILE_MODE if TORCH_COMPILE_MODE != "false" else "reduce-overhead",
-                use_cuda_graphs=CUDA_GRAPHS,
-            )
-            logger.info("streaming_optimizations_enabled")
+            opt_kwargs = {
+                "decode_window_frames": 80,
+                "use_compile": (os.getenv("TORCH_COMPILE", "true").lower() == "true"),
+                "compile_mode": TORCH_COMPILE_MODE if TORCH_COMPILE_MODE != "false" else "reduce-overhead",
+                "use_cuda_graphs": CUDA_GRAPHS,
+                "use_fast_codebook": USE_FAST_CODEBOOK,
+                "use_codebook_cuda_graph": USE_CODEBOOK_CUDA_GRAPH,
+                "compile_codebook_predictor": (not USE_CODEBOOK_CUDA_GRAPH),
+            }
+            supported = inspect.signature(model.enable_streaming_optimizations).parameters
+            filtered_kwargs = {k: v for k, v in opt_kwargs.items() if k in supported}
+            model.enable_streaming_optimizations(**filtered_kwargs)
+            logger.bind(**filtered_kwargs).info("streaming_optimizations_enabled")
         except Exception as e:
             logger.warning("Failed to enable streaming optimizations: {}", e)
 
@@ -888,6 +939,22 @@ def _load_model_sync() -> None:
 
     _precompute_voice_prompts()
     _gpu_warmup()
+
+    # Manual CUDA graph capture for the 31-step codebook predictor loop
+    # (must run after warmup on the same _infer_executor thread as inference).
+    if (
+        USE_CODEBOOK_CUDA_GRAPH
+        and torch.cuda.is_available()
+        and hasattr(model, "capture_codebook_cuda_graph")
+    ):
+        try:
+            t_cg = time.time()
+            model.capture_codebook_cuda_graph(warmup_runs=3)
+            logger.bind(capture_ms=round((time.time() - t_cg) * 1000)).success(
+                "codebook_cuda_graph_captured"
+            )
+        except Exception as e:
+            logger.warning("capture_codebook_cuda_graph failed, continuing without: {}", e)
 
     # Release all unused cached memory back to the driver
     if torch.cuda.is_available():
@@ -1091,21 +1158,27 @@ def convert_audio_format(audio_data: np.ndarray, sample_rate: int, output_format
     buffer = io.BytesIO()
 
     if output_format in ("wav", "wave"):
-        if _TORCHAUDIO:
-            audio_tensor = torch.from_numpy(audio_data).unsqueeze(0)
-            torchaudio.save(buffer, audio_tensor, sample_rate, format="wav")
-        else:
-            sf.write(buffer, audio_data, sample_rate, format="WAV")
+        sf.write(buffer, audio_data, sample_rate, format="WAV")
         content_type = "audio/wav"
     elif output_format == "mp3":
-        if not _TORCHAUDIO:
-            raise RuntimeError("MP3 encoding requires the in-memory torchaudio FFmpeg backend")
-        # Preserve the existing PCM16 conversion without pydub's disk-backed temp files.
-        wav_buffer = io.BytesIO()
-        sf.write(wav_buffer, audio_data, sample_rate, format="WAV")
-        wav_buffer.seek(0)
-        audio_tensor, _ = torchaudio.load(wav_buffer, format="wav", backend="ffmpeg")
-        torchaudio.save(buffer, audio_tensor, sample_rate, format="mp3", backend="ffmpeg")
+        # Encode strictly in-memory via ffmpeg stdin->stdout pipe (zero temp files;
+        # avoids fragile torchaudio FFmpeg backend changes across PyTorch versions).
+        pcm16 = (np.clip(audio_data, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-loglevel", "error", "-f", "s16le",
+                "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
+                "-codec:a", "libmp3lame", "-b:a", "128k", "-f", "mp3", "pipe:1",
+            ],
+            input=pcm16,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ffmpeg MP3 encoding failed (rc={proc.returncode}): {err}")
+        buffer.write(proc.stdout)
         content_type = "audio/mpeg"
     elif output_format == "pcm":
         clipped = np.clip(audio_data, -1.0, 1.0)
@@ -1445,42 +1518,67 @@ async def _stream_synthesize(text, language, voice_file, gen_kwargs):
 
     Routes through _infer_queue (not _infer_executor directly) so streaming
     jobs are serialized with batch/single jobs.  queue.get() has a timeout
-    to prevent infinite hangs if the GPU thread stalls.
+    and producer puts are bounded/cancellable so client disconnects can never
+    deadlock the single inference worker thread.
     """
     chunk_queue = asyncio.Queue(maxsize=2)
     loop = asyncio.get_running_loop()
+    cancel_event = threading.Event()
+
+    def _drain_queue() -> None:
+        while True:
+            try:
+                chunk_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    def _put_item(item) -> bool:
+        while not cancel_event.is_set():
+            fut = asyncio.run_coroutine_threadsafe(chunk_queue.put(item), loop)
+            try:
+                fut.result(timeout=0.5)
+                return True
+            except (TimeoutError, FuturesTimeoutError):
+                if not fut.cancel() and fut.done() and not fut.cancelled():
+                    return fut.exception() is None
+            except Exception:
+                return False
+        return False
 
     def _run():
-        sentinel_sent = False
+        if cancel_event.is_set():
+            return
         try:
             for chunk, sr in _do_synthesize_streaming(text, language, voice_file, gen_kwargs):
-                asyncio.run_coroutine_threadsafe(chunk_queue.put((chunk, sr)), loop).result()
-            asyncio.run_coroutine_threadsafe(chunk_queue.put(None), loop).result()
-            sentinel_sent = True
+                if cancel_event.is_set():
+                    return
+                if not _put_item((chunk, sr)):
+                    return
+            if not cancel_event.is_set():
+                _put_item(None)
         except Exception as e:
-            try:
-                asyncio.run_coroutine_threadsafe(chunk_queue.put(e), loop).result()
-                sentinel_sent = True
-            except Exception:
-                pass
-        finally:
-            if not sentinel_sent:
-                try:
-                    asyncio.run_coroutine_threadsafe(chunk_queue.put(None), loop).result(timeout=5)
-                except Exception:
-                    pass
+            if not cancel_event.is_set():
+                _put_item(e)
 
     # Submit through PriorityInferQueue instead of _infer_executor directly.
     # Fire-and-forget: we consume chunks from chunk_queue, not the submit future.
     asyncio.ensure_future(_infer_queue.submit(_run, priority=PRIORITY_REALTIME))
 
-    while True:
-        item = await asyncio.wait_for(chunk_queue.get(), timeout=REQUEST_TIMEOUT)
-        if item is None:
-            break
-        if isinstance(item, Exception):
-            raise item
-        yield item
+    try:
+        while True:
+            item = await asyncio.wait_for(chunk_queue.get(), timeout=REQUEST_TIMEOUT)
+            if item is None:
+                break
+            if isinstance(item, Exception):
+                raise item
+            yield item
+    finally:
+        cancel_event.set()
+        _drain_queue()
+        try:
+            loop.call_soon_threadsafe(_drain_queue)
+        except RuntimeError:
+            pass
 
 
 async def _encode_audio_async(audio_data: np.ndarray, sample_rate: int, output_format: str) -> tuple[bytes, str]:
@@ -1598,27 +1696,29 @@ async def synthesize_speech_stream(request: TTSRequest) -> StreamingResponse:
     request_id = str(uuid.uuid4())[:8]
     await _ensure_model_loaded()
     await _queue_tracker.acquire(request_id, "/v1/audio/speech/stream")
+    release_once = _queue_tracker.make_releaser()
 
-    if not request.input or not request.input.strip():
-        await _queue_tracker.release()
-        logger.bind(request_id=request_id, endpoint="/v1/audio/speech/stream").warning("Request rejected: empty input")
-        raise APIError(400, "EMPTY_INPUT", "Input text is required")
+    try:
+        if not request.input or not request.input.strip():
+            logger.bind(request_id=request_id, endpoint="/v1/audio/speech/stream").warning("Request rejected: empty input")
+            raise APIError(400, "EMPTY_INPUT", "Input text is required")
 
-    voice_file = resolve_voice(request.voice)
-    language = request.language or detect_language(request.input)
-    text = request.input.strip()
-    sentences = _split_sentences(text)
+        voice_file = resolve_voice(request.voice)
+        language = request.language or detect_language(request.input)
+        text = request.input.strip()
+        sentences = _split_sentences(text)
 
-    if not sentences:
-        await _queue_tracker.release()
-        logger.bind(request_id=request_id, endpoint="/v1/audio/speech/stream").warning("Request rejected: no sentences")
-        raise APIError(400, "NO_SENTENCES", "No sentences found in input")
+        if not sentences:
+            logger.bind(request_id=request_id, endpoint="/v1/audio/speech/stream").warning("Request rejected: no sentences")
+            raise APIError(400, "NO_SENTENCES", "No sentences found in input")
 
-    effective_mode = _effective_stream_mode(request)
-    if effective_mode == "token" and not _HAS_STREAMING:
-        await _queue_tracker.release()
-        raise APIError(400, "TOKEN_STREAMING_UNAVAILABLE",
-                       "stream_mode='token' requires the streaming TTS fork")
+        effective_mode = _effective_stream_mode(request)
+        if effective_mode == "token" and not _HAS_STREAMING:
+            raise APIError(400, "TOKEN_STREAMING_UNAVAILABLE",
+                           "stream_mode='token' requires the streaming TTS fork")
+    except BaseException:
+        await release_once()
+        raise
 
     async def generate():
         try:
@@ -1748,15 +1848,16 @@ async def synthesize_speech_stream(request: TTSRequest) -> StreamingResponse:
                          chars=len(text), total_ms=round((time.perf_counter() - t_stream_start) * 1000),
                          ).info("stream_complete")
         finally:
-            await _queue_tracker.release()
+            await release_once()
 
-    return StreamingResponse(
+    return _TrackedStreamingResponse(
         generate(),
         media_type="text/event-stream",
         headers={
             "X-Accel-Buffering": "no",
             "Cache-Control": "no-cache",
         },
+        on_complete=release_once,
     )
 
 
@@ -1779,9 +1880,9 @@ async def clone_voice(
         raise APIError(400, "EMPTY_INPUT", "Input text is required")
 
     await _queue_tracker.acquire(request_id, "/v1/audio/speech/clone")
-    await _ensure_model_loaded()
 
     try:
+        await _ensure_model_loaded()
         # Read reference audio and compute/cache speaker embedding
         audio_bytes = await file.read()
         text = input.strip()
@@ -1865,26 +1966,28 @@ async def synthesize_speech_stream_pcm(request: TTSRequest) -> StreamingResponse
     request_id = str(uuid.uuid4())[:8]
     await _ensure_model_loaded()
     await _queue_tracker.acquire(request_id, "/v1/audio/speech/stream/pcm")
+    release_once = _queue_tracker.make_releaser()
 
-    if not request.input or not request.input.strip():
-        await _queue_tracker.release()
-        logger.bind(request_id=request_id, endpoint="/v1/audio/speech/stream/pcm").warning("Request rejected: empty input")
-        raise APIError(400, "EMPTY_INPUT", "Input text is required")
+    try:
+        if not request.input or not request.input.strip():
+            logger.bind(request_id=request_id, endpoint="/v1/audio/speech/stream/pcm").warning("Request rejected: empty input")
+            raise APIError(400, "EMPTY_INPUT", "Input text is required")
 
-    voice_file = resolve_voice(request.voice)
-    language = request.language or detect_language(request.input)
-    text = request.input.strip()
-    sentences = _split_sentences(text)
-    if not sentences:
-        await _queue_tracker.release()
-        logger.bind(request_id=request_id, endpoint="/v1/audio/speech/stream/pcm").warning("Request rejected: no sentences")
-        raise APIError(400, "NO_SENTENCES", "No sentences found in input")
+        voice_file = resolve_voice(request.voice)
+        language = request.language or detect_language(request.input)
+        text = request.input.strip()
+        sentences = _split_sentences(text)
+        if not sentences:
+            logger.bind(request_id=request_id, endpoint="/v1/audio/speech/stream/pcm").warning("Request rejected: no sentences")
+            raise APIError(400, "NO_SENTENCES", "No sentences found in input")
 
-    effective_mode = _effective_stream_mode(request)
-    if effective_mode == "token" and not _HAS_STREAMING:
-        await _queue_tracker.release()
-        raise APIError(400, "TOKEN_STREAMING_UNAVAILABLE",
-                       "stream_mode='token' requires the streaming TTS fork")
+        effective_mode = _effective_stream_mode(request)
+        if effective_mode == "token" and not _HAS_STREAMING:
+            raise APIError(400, "TOKEN_STREAMING_UNAVAILABLE",
+                           "stream_mode='token' requires the streaming TTS fork")
+    except BaseException:
+        await release_once()
+        raise
 
     async def pcm_generator():
         global _last_used
@@ -2004,10 +2107,10 @@ async def synthesize_speech_stream_pcm(request: TTSRequest) -> StreamingResponse
                          chars=len(text), total_ms=round((time.perf_counter() - t_pcm_start) * 1000),
                          ).info("pcm_stream_complete")
         finally:
-            await _queue_tracker.release()
+            await release_once()
 
     pcm_sr = request.sample_rate or 24000
-    return StreamingResponse(
+    return _TrackedStreamingResponse(
         pcm_generator(),
         media_type="application/octet-stream",
         headers={
@@ -2016,6 +2119,7 @@ async def synthesize_speech_stream_pcm(request: TTSRequest) -> StreamingResponse
             "X-PCM-Channels": "1",
             "Content-Disposition": 'attachment; filename="speech.pcm"',
         },
+        on_complete=release_once,
     )
 
 
@@ -2064,7 +2168,6 @@ async def ws_synthesize(websocket: WebSocket) -> None:
                 effective_mode = ws_stream_mode or STREAM_TYPE
                 if effective_mode == "token" and not _HAS_STREAMING:
                     await websocket.send_json({"event": "error", "detail": "stream_mode='token' requires the streaming TTS fork"})
-                    await _queue_tracker.release()
                     continue
                 if effective_mode == "token":
                     # Per-token streaming — no sentence splitting
