@@ -219,8 +219,6 @@ PRELOAD_MODEL = os.getenv("PRELOAD_MODEL", "false").lower() in ("true", "1")
 async def lifespan(app):
     # Startup
     _infer_queue.start()
-    if _prometheus_available:
-        Instrumentator().instrument(app).expose(app)
     _set_cpu_affinity()
     asyncio.create_task(_idle_watchdog())
     asyncio.create_task(_inference_watchdog())
@@ -265,6 +263,9 @@ class APIError(Exception):
 
 
 app = FastAPI(title="Qwen3-TTS API", lifespan=lifespan)
+
+if _prometheus_available:
+    Instrumentator().instrument(app).expose(app)
 
 
 @app.exception_handler(APIError)
@@ -728,16 +729,16 @@ def _apply_torch_compile() -> None:
         return
     try:
         compile_mode = TORCH_COMPILE_MODE
-        # PyTorch doesn't allow both mode and options simultaneously.
-        # max-autotune already enables CUDA graphs internally, so only
-        # pass explicit options when using a mode that doesn't (e.g. "default").
-        if CUDA_GRAPHS and torch.cuda.is_available() and compile_mode not in ("max-autotune", "max-autotune-no-cudagraphs"):
-            compile_options: dict | None = {"triton.cudagraphs": True}
+        # PyTorch forbids passing both mode and options simultaneously.
+        # "reduce-overhead" and "max-autotune" already enable CUDA graphs internally.
+        if CUDA_GRAPHS and torch.cuda.is_available() and compile_mode not in ("reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"):
+            model.model = torch.compile(
+                model.model, fullgraph=False, options={"triton.cudagraphs": True},
+            )
         else:
-            compile_options = None
-        model.model = torch.compile(
-            model.model, mode=compile_mode, fullgraph=False, options=compile_options,
-        )
+            model.model = torch.compile(
+                model.model, mode=compile_mode, fullgraph=False,
+            )
         logger.bind(compile_mode=compile_mode, cuda_graphs=CUDA_GRAPHS).success(
             "torch.compile enabled"
         )
@@ -850,16 +851,16 @@ def _load_model_sync() -> None:
     if os.getenv("TORCH_COMPILE", "true").lower() == "true":
         try:
             compile_mode = TORCH_COMPILE_MODE
-            # PyTorch doesn't allow both mode and options simultaneously.
-            # max-autotune already enables CUDA graphs internally, so only
-            # pass explicit options when using a mode that doesn't (e.g. "default").
-            if CUDA_GRAPHS and torch.cuda.is_available() and compile_mode not in ("max-autotune", "max-autotune-no-cudagraphs"):
-                compile_options: dict | None = {"triton.cudagraphs": True}
+            # PyTorch forbids passing both mode and options simultaneously.
+            # "reduce-overhead" and "max-autotune" already enable CUDA graphs internally.
+            if CUDA_GRAPHS and torch.cuda.is_available() and compile_mode not in ("reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"):
+                model.model = torch.compile(
+                    model.model, fullgraph=False, options={"triton.cudagraphs": True},
+                )
             else:
-                compile_options = None
-            model.model = torch.compile(
-                model.model, mode=compile_mode, fullgraph=False, options=compile_options,
-            )
+                model.model = torch.compile(
+                    model.model, mode=compile_mode, fullgraph=False,
+                )
             logger.bind(compile_mode=compile_mode, cuda_graphs=CUDA_GRAPHS).success(
                 "torch.compile enabled"
             )
