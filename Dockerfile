@@ -30,22 +30,23 @@ COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
 
 # FlashAttention 2 is an optional optimization. The runtime automatically falls
-# back to PyTorch SDPA when it is absent. Keep installation explicit so a failed
-# compile never masquerades as a successful optimized image.
+# back to PyTorch SDPA when it is absent. Default to the official prebuilt
+# v2.7.4.post1 wheel matching pytorch:2.6.0-cuda12.4 (cp311, cxx11abiFALSE) so
+# sm_86/sm_89 GPUs get FlashAttention 2 without a long CPU compile.
+# (v2.8.3* cu12torch2.6cxx11abiFALSE wheels are misbuilt with cxx11abi=TRUE;
+#  see Dao-AILab/flash-attention#3355.)
 ARG INSTALL_FLASH_ATTN=true
+ARG FLASH_ATTN_WHEEL_URL="https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/flash_attn-2.7.4.post1%2Bcu12torch2.6cxx11abiFALSE-cp311-cp311-linux_x86_64.whl"
+ARG TORCH_CUDA_ARCH_LIST="8.6;8.9"
 RUN if [ "$INSTALL_FLASH_ATTN" = "true" ]; then \
-      FLASH_ATTENTION_FORCE_BUILD=TRUE \
-      TORCH_CUDA_ARCH_LIST="8.9" \
-      MAX_JOBS=2 \
-      pip install --no-cache-dir flash-attn==2.8.3.post1 --no-build-isolation; \
+      pip install --no-cache-dir "$FLASH_ATTN_WHEEL_URL"; \
     else \
       echo "Building without FlashAttention; runtime will use SDPA"; \
     fi
 
-# Optional quantization
+# Optional quantization (bitsandbytes for int8 only; torchao==0.16.0 removed
+# because it is incompatible with torch==2.6.0+cu124 and logs startup errors).
 RUN pip install --no-cache-dir "bitsandbytes==0.49.2" || true
-# torchao for FP8 quantization (transformers 4.57+ expects this version's API)
-RUN pip install --no-cache-dir torchao==0.16.0 || true
 
 # Streaming TTS fork — MUST be last pip install to override qwen-tts==0.1.1
 # from requirements.txt. Adds stream_generate_voice_clone() method.
